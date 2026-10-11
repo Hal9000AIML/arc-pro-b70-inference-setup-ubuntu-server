@@ -24,7 +24,6 @@ ISO_SHA256="${ISO_SHA256-d6dab0c3a657988501b4bd76f1297c053df710e06e0c3aece60dead
 SRC_ISO="${WORK_DIR}/$(basename "$ISO_URL")"
 # Override when tools are unpacked locally instead of installed (no sudo).
 XORRISO="${XORRISO:-xorriso}"
-GRUB_HYBRID_MBR="${GRUB_HYBRID_MBR:-/usr/lib/grub/i386-pc/boot_hybrid.img}"
 
 if [[ ! -f "$SETUP_SH" ]]; then
     echo "ERROR: $SETUP_SH not found. Run this from the ProB70_Install directory."
@@ -42,10 +41,6 @@ if [[ "$MISSING" == "1" ]]; then
     echo ""
     echo "Install on Ubuntu/WSL with:"
     echo "  sudo apt-get update && sudo apt-get install -y xorriso p7zip-full wget"
-    exit 1
-fi
-if [[ ! -f "$GRUB_HYBRID_MBR" ]]; then
-    echo "Missing: $GRUB_HYBRID_MBR (sudo apt-get install -y grub-pc-bin)"
     exit 1
 fi
 
@@ -194,32 +189,15 @@ fi
 
 # --- Repack as hybrid ISO ---------------------------------------------------
 echo ">>> Building $OUT_ISO"
-cd "$EXTRACT_DIR"
+rm -f "$OUT_ISO"
 
-# Locate boot images extracted by 7z (Ubuntu 24.04 layout)
-EFI_IMG="boot/grub/efi.img"
-BIOS_IMG="boot/grub/i386-pc/eltorito.img"
-
-# Fall back to alternate paths if needed
-[[ ! -f "$EFI_IMG" ]] && EFI_IMG=$(find . -name "efi.img" | head -1 | sed 's|^\./||')
-[[ ! -f "$BIOS_IMG" ]] && BIOS_IMG=$(find . -name "eltorito.img" | head -1 | sed 's|^\./||')
-
-"$XORRISO" -as mkisofs \
-    -r -V "ARCB70_AUTOINSTALL" \
-    -o "$OUT_ISO" \
-    --grub2-mbr "$GRUB_HYBRID_MBR" \
-    -partition_offset 16 \
-    --mbr-force-bootable \
-    -append_partition 2 0xef "$EFI_IMG" \
-    -appended_part_as_gpt \
-    -iso_mbr_part_type a2a0d0ebe5b9334487c068b6b72699c7 \
-    -c '/boot.catalog' \
-    -b "$BIOS_IMG" \
-        -no-emul-boot -boot-load-size 4 -boot-info-table --grub2-boot-info \
-    -eltorito-alt-boot \
-    -e '--interval:appended_partition_2:::' \
-        -no-emul-boot \
-    .
+# 24.04 keeps its EFI image in an appended partition, not as a file in the
+# tree, so rebuilding boot records by hand fails. Replay the source ISO's own
+# BIOS + UEFI boot setup and only overlay the files we changed.
+"$XORRISO" -indev "$SRC_ISO" -outdev "$OUT_ISO" \
+    -map "$NOCLOUD_DIR" /nocloud \
+    -map "$GRUB_CFG" /boot/grub/grub.cfg \
+    -boot_image any replay
 
 cd "$SCRIPT_DIR"
 SIZE=$(du -h "$OUT_ISO" | cut -f1)
