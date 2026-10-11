@@ -17,8 +17,14 @@ WORK_DIR="${SCRIPT_DIR}/iso_build"
 OUT_ISO="${SCRIPT_DIR}/arc-pro-b70-autoinstall.iso"
 SETUP_SH="${SCRIPT_DIR}/odin-b70-setup.sh"
 
-ISO_URL="${ISO_URL:-https://releases.ubuntu.com/24.04/ubuntu-24.04.2-live-server-amd64.iso}"
+# 24.04.2 moved to old-releases once newer point releases shipped.
+ISO_URL="${ISO_URL:-https://old-releases.ubuntu.com/releases/24.04/ubuntu-24.04.2-live-server-amd64.iso}"
+# Published SHA256 for the default ISO; set ISO_SHA256="" to skip when overriding ISO_URL.
+ISO_SHA256="${ISO_SHA256-d6dab0c3a657988501b4bd76f1297c053df710e06e0c3aece60dead24f270b4d}"
 SRC_ISO="${WORK_DIR}/$(basename "$ISO_URL")"
+# Override when tools are unpacked locally instead of installed (no sudo).
+XORRISO="${XORRISO:-xorriso}"
+GRUB_HYBRID_MBR="${GRUB_HYBRID_MBR:-/usr/lib/grub/i386-pc/boot_hybrid.img}"
 
 if [[ ! -f "$SETUP_SH" ]]; then
     echo "ERROR: $SETUP_SH not found. Run this from the ProB70_Install directory."
@@ -28,7 +34,7 @@ fi
 # --- Dependency check -------------------------------------------------------
 need() { command -v "$1" >/dev/null 2>&1 || { echo "Missing: $1"; MISSING=1; }; }
 MISSING=0
-need xorriso
+need "$XORRISO"
 need wget
 need 7z
 need sed
@@ -38,13 +44,22 @@ if [[ "$MISSING" == "1" ]]; then
     echo "  sudo apt-get update && sudo apt-get install -y xorriso p7zip-full wget"
     exit 1
 fi
+if [[ ! -f "$GRUB_HYBRID_MBR" ]]; then
+    echo "Missing: $GRUB_HYBRID_MBR (sudo apt-get install -y grub-pc-bin)"
+    exit 1
+fi
 
 mkdir -p "$WORK_DIR"
 
 # --- Download base ISO ------------------------------------------------------
 if [[ ! -f "$SRC_ISO" ]]; then
     echo ">>> Downloading $(basename "$ISO_URL")"
-    wget -O "$SRC_ISO" "$ISO_URL"
+    wget -O "$SRC_ISO.part" "$ISO_URL"
+    mv "$SRC_ISO.part" "$SRC_ISO"
+fi
+if [[ -n "$ISO_SHA256" ]]; then
+    echo ">>> Verifying SHA256"
+    echo "${ISO_SHA256}  ${SRC_ISO}" | sha256sum -c - || { echo "ERROR: checksum mismatch"; exit 1; }
 fi
 
 # --- Extract ISO ------------------------------------------------------------
@@ -68,7 +83,8 @@ mkdir -p "$NOCLOUD_DIR"
 # - Default creds: user / changeme (hash for 'changeme')
 # - Embeds odin-b70-setup.sh into /opt and registers a first-boot oneshot
 # Hash generated with: mkpasswd -m sha-512 changeme
-USER_HASH='$6$rounds=4096$abcdefgh$LcjyAtZUWHHEWVKvkKqvkLwLqYNqXMNwwsvtNZqfUmsRWlOQ4lHsT4F9rPzRkAcLbLbcc/jtWTOmXhk0vCAJ./'
+# (The previous hash did not match 'changeme'; this one was verified with crypt.)
+USER_HASH='$6$UTmf6iNtpOmb3hAU$yJi23Va/wqZSQRYWVwrzp9JiOkbSaTCRKjIDAsHxJzpv5MjWVq1/lJwcX2WQZpsNNgdTpXzC3fcujpN1F5R0L1'
 
 cat > "${NOCLOUD_DIR}/user-data" <<USERDATA
 #cloud-config
@@ -188,10 +204,10 @@ BIOS_IMG="boot/grub/i386-pc/eltorito.img"
 [[ ! -f "$EFI_IMG" ]] && EFI_IMG=$(find . -name "efi.img" | head -1 | sed 's|^\./||')
 [[ ! -f "$BIOS_IMG" ]] && BIOS_IMG=$(find . -name "eltorito.img" | head -1 | sed 's|^\./||')
 
-xorriso -as mkisofs \
+"$XORRISO" -as mkisofs \
     -r -V "ARCB70_AUTOINSTALL" \
     -o "$OUT_ISO" \
-    --grub2-mbr /usr/lib/grub/i386-pc/boot_hybrid.img \
+    --grub2-mbr "$GRUB_HYBRID_MBR" \
     -partition_offset 16 \
     --mbr-force-bootable \
     -append_partition 2 0xef "$EFI_IMG" \
