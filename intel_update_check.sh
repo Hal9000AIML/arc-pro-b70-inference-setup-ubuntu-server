@@ -41,7 +41,7 @@ UPGRADABLE=$(apt list --upgradable 2>/dev/null | grep -iE "intel|xe|gpu|firmware
 UPGRADABLE="[${UPGRADABLE}]"
 
 KERNEL=$(uname -r)
-GUC=$(dmesg 2>/dev/null | grep -iE "xe.*guc.*loaded|bmg_guc" | tail -5 | tr '\n' '|' | sed 's/"/\\"/g; s/|$//')
+GUC=$(sudo dmesg 2>/dev/null | grep -iE "xe.*guc.*loaded|bmg_guc" | tail -5 | tr '\n' '|' | sed 's/"/\\"/g; s/|$//')
 XE_MOD=$(modinfo xe 2>/dev/null | grep -E "^(filename|version|srcversion):" | tr '\n' '|' | sed 's/"/\\"/g; s/|$//')
 
 LINE="{\"timestamp\":\"$TS\",\"host\":\"$HOST\",\"kernel\":\"$KERNEL\",\"guc_dmesg\":\"$GUC\",\"xe_modinfo\":\"$XE_MOD\",\"packages\":$pkg_json,\"upgradable\":$UPGRADABLE}"

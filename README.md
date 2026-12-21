@@ -43,6 +43,12 @@ that do not match the rest of this README yet.
   1,3 with four cards (the verified pair on the reference rig), TP=2 on cards
   0,1 with two or three, and TP=1 with one. Before this, cards 1,3 were
   hardcoded, which could not work on a two-card machine.
+- **Driver versions on the reference rig (checked 2026-12-21):**
+  compute-runtime 26.18.38308.1, IGC 2.34.4, oneAPI DPC++ 2026.1, kernel
+  6.17.0-20, running the llama.cpp SYCL layout. That is newer than the
+  25.48.36300.8 / IGC 2.24.8 pair this script pins. The pin exists because
+  of a vLLM JIT crash on 26.09 with IGC 2.30.1; the newer pair has not been
+  re-tested with vLLM, so the pin stays until it has.
 - **WSL2 is experimental.** The script detects WSL2 and skips the kernel,
   GRUB, GuC firmware and xe tuning steps, which do not exist there. This has
   not been verified on B70 hardware. See the

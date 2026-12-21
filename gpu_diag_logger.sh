@@ -29,25 +29,25 @@ TS=$(date '+%F %T')
 
 # ----- Quick state collectors -----
 get_pci_count() {
-    lspci 2>/dev/null | grep -c 'e223' || echo 0
+    lspci 2>/dev/null | grep -c 'e223' || true
 }
 get_card_count() {
-    ls /sys/class/drm/ 2>/dev/null | grep -cE '^card[0-9]+$' || echo 0
+    ls /sys/class/drm/ 2>/dev/null | grep -cE '^card[0-9]+$' || true
 }
 get_xe_bound() {
-    ls /sys/bus/pci/drivers/xe/ 2>/dev/null | grep -c '0000:' || echo 0
+    ls /sys/bus/pci/drivers/xe/ 2>/dev/null | grep -c '0000:' || true
 }
 get_vllm_health() {
     curl -sf --max-time 3 http://127.0.0.1:8000/health >/dev/null 2>&1 && echo "OK" || echo "DOWN"
 }
 get_pcode_timeouts() {
-    sudo dmesg 2>/dev/null | grep -c 'PCODE initialization timedout' || echo 0
+    sudo dmesg 2>/dev/null | grep -c 'PCODE initialization timedout' || true
 }
 get_survivability_count() {
-    sudo dmesg 2>/dev/null | grep -c 'In Survivability Mode' || echo 0
+    sudo dmesg 2>/dev/null | grep -c 'In Survivability Mode' || true
 }
 get_engine_resets() {
-    sudo dmesg 2>/dev/null | grep -cE 'Engine reset:.*engine_class' || echo 0
+    sudo dmesg 2>/dev/null | grep -cE 'Engine reset:.*engine_class' || true
 }
 
 PCI=$(get_pci_count)
@@ -157,16 +157,32 @@ write_detail() {
     } >> "$DETAIL"
 }
 
+rotate_logs() {
+    # Delete per-day detail logs older than 14 days.
+    find "$LOGDIR" -name 'detail-*.log' -mtime +14 -delete 2>/dev/null
+    # Cap the append-only state/events logs (one line per snapshot/transition)
+    # so they cannot grow without bound the way detail-*.log was rotated but
+    # these were not.
+    for f in "$STATE" "$EVENTS"; do
+        if [ -f "$f" ] && [ "$(wc -l < "$f" 2>/dev/null || echo 0)" -gt 20000 ]; then
+            tail -n 10000 "$f" > "$f.tmp" 2>/dev/null && mv "$f.tmp" "$f"
+        fi
+    done
+}
+
 if [[ "$MODE" == "--watch" ]]; then
     while true; do
+        # Recompute the daily filename and rotate INSIDE the loop: previously the
+        # rotation/find sat after this infinite loop (unreachable), and DETAIL was
+        # pinned to the start-day file, so a long-running watcher filled the disk.
+        DETAIL="$LOGDIR/detail-$(date +%F).log"
         write_detail
+        rotate_logs
         sleep 60
     done
 fi
 
 write_detail
-
-# Rotate detail logs older than 14 days
-find "$LOGDIR" -name 'detail-*.log' -mtime +14 -delete 2>/dev/null
+rotate_logs
 
 exit 0
