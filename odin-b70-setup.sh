@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# Intel B70 Inference Server — Automated Setup Script v1.2.0
+# Intel B70 Inference Server — Automated Setup Script v1.5.0
 #
 # Sets up Intel Arc Pro B70 GPUs for LLM inference with vLLM tensor parallelism.
 # Tested on Ubuntu Server 24.04 LTS with 2x and 4x B70 configurations.
@@ -9,7 +9,9 @@
 #   - 1-4x Intel Arc Pro B70 GPUs (32GB VRAM each)
 #   - 64GB+ system RAM (128GB recommended for large MoE models)
 #   - PCIe x16 slots (Gen 3.0+ works, Gen 5.0 optimal)
-#   - Ubuntu Server 24.04 LTS
+#   - Ubuntu Server 24.04 LTS (bare metal), or Ubuntu 24.04 under WSL2
+#     (WSL2 support is EXPERIMENTAL and unverified on B70 hardware; the
+#     kernel, GRUB, firmware and xe tuning steps are skipped there)
 #
 # BIOS requirements (must be set manually before running this script):
 #   - Above 4G Decoding: ENABLED
@@ -28,7 +30,7 @@
 # =============================================================================
 set -euo pipefail
 
-SCRIPT_VERSION="1.4.0"
+SCRIPT_VERSION="1.5.0"
 LOG="/var/log/odin-b70-setup.log"
 
 # --- Configuration (edit these) ---
@@ -45,6 +47,13 @@ KERNEL_VERSION="6.17.0-20-generic"              # Minimum kernel for B70
 COMPUTE_RUNTIME_VERSION="25.48.36300.8"         # Stable for BMG + vLLM (do not upgrade)
 IGC_VERSION="v2.24.8"                           # Paired with 25.48 (do not upgrade)
 VLLM_DOCKER_IMAGE="vllm-xpu:gemma4-fixed"      # See post-install hook for patches baked in
+VLLM_FALLBACK_IMAGE="intel/vllm:0.21.0-xpu"    # Pre-built image used only if the source build fails
+# Tensor-parallel size and Level Zero card mask for vLLM. Leave empty to pick
+# from the detected card count: 4+ cards -> TP=2 on cards 1,3 (the pair
+# verified on the reference rig), 2-3 cards -> TP=2 on cards 0,1,
+# 1 card -> TP=1 on card 0.
+VLLM_TP_SIZE=""
+VLLM_ZE_AFFINITY_MASK=""
 # ----------------------------------
 
 touch "$LOG" && chmod 600 "$LOG"
@@ -77,9 +86,28 @@ fi
 echo "User: ${REAL_USER} | Home: ${REAL_HOME}"
 echo ""
 
+# WSL2 detection. Under WSL2 the GPUs are reached through the Windows driver
+# (/dev/dxg), so there is no Linux kernel, bootloader, firmware or xe driver
+# to manage, and lspci cannot see the cards.
+IS_WSL=false
+if grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then
+    IS_WSL=true
+    echo "WSL2 detected: skipping kernel, GRUB, GuC firmware and xe tuning steps."
+    echo "NOTE: the WSL2 path is experimental and unverified on B70 hardware."
+    if [[ ! -e /dev/dxg ]]; then
+        echo "WARNING: /dev/dxg is missing. Install the Intel Arc Pro Windows driver"
+        echo "         and run 'wsl --update' on the Windows side."
+    fi
+    echo ""
+fi
+
 # Check for B70 GPUs
-B70_COUNT=$(lspci | grep -c "Intel.*e223" 2>/dev/null || echo 0)
-if [[ "$B70_COUNT" -eq 0 ]]; then
+B70_COUNT=$(lspci 2>/dev/null | grep -c "Intel.*e223" || true)
+B70_COUNT=${B70_COUNT:-0}
+if [[ "$IS_WSL" == "true" ]]; then
+    echo "GPU count is not visible from inside WSL2; assuming 2 unless"
+    echo "VLLM_TP_SIZE / VLLM_ZE_AFFINITY_MASK are set at the top of this script."
+elif [[ "$B70_COUNT" -eq 0 ]]; then
     echo "WARNING: No Intel Arc Pro B70 GPUs detected (device e223)."
     echo "         Make sure BIOS has Above 4G Decoding and ReBAR enabled."
     echo ""
@@ -118,6 +146,9 @@ echo "    Done."
 echo ""
 echo ">>> [2/11] Kernel 6.17+ for Battlemage xe driver"
 
+if [[ "$IS_WSL" == "true" ]]; then
+    echo "    WSL2: kernel is supplied by Windows, nothing to install."
+else
 CURRENT_KERNEL=$(uname -r)
 CURRENT_MAJOR=$(echo "$CURRENT_KERNEL" | cut -d. -f1)
 CURRENT_MINOR=$(echo "$CURRENT_KERNEL" | cut -d. -f2)
@@ -178,6 +209,7 @@ GRUBPY
     echo "    GRUB: added iommu=pt pci=realloc"
     NEED_REBOOT=true
 fi
+fi  # end of bare-metal-only kernel + GRUB block
 
 echo "    Done."
 
@@ -255,6 +287,9 @@ rm -rf "$WORK_DIR"
 # CRITICAL: the xe driver loads bmg_guc_70.bin.zst (compressed). Placing an
 # uncompressed bmg_guc_70.bin next to it will take precedence and crash all
 # GPUs with -EINVAL. ALWAYS install as .bin.zst, never as raw .bin.
+if [[ "$IS_WSL" == "true" ]]; then
+    echo "    WSL2: GuC/HuC firmware is loaded by the Windows driver, skipping."
+else
 echo "    Updating GuC + HuC firmware from linux-firmware.git HEAD..."
 apt-get install -y --only-upgrade -qq linux-firmware >/dev/null 2>&1 || true
 apt-get install -y -qq zstd >/dev/null 2>&1
@@ -281,6 +316,7 @@ else
     echo "    Falling back to distro linux-firmware package."
 fi
 rm -rf "$FW_TMP"
+fi  # end of bare-metal-only firmware block
 
 # Add user to render and video groups
 usermod -aG render "${REAL_USER}" 2>/dev/null || true
@@ -334,13 +370,13 @@ sudo -u "${REAL_USER}" git clone --depth 1 https://github.com/vllm-project/vllm.
 if ! docker buildx build -f docker/Dockerfile.xpu -t "${VLLM_DOCKER_IMAGE}" --target vllm-openai --load . 2>&1 | tee -a "$LOG"; then
     echo "    ERROR: vLLM Docker build failed"
     echo "    Falling back to pre-built image..."
-    docker pull intel/vllm:0.17.0-xpu
-    VLLM_DOCKER_IMAGE="intel/vllm:0.17.0-xpu"
+    docker pull "${VLLM_FALLBACK_IMAGE}"
+    VLLM_DOCKER_IMAGE="${VLLM_FALLBACK_IMAGE}"
 fi
 
-# Upgrade transformers inside container for Gemma 4 architecture support
-echo "    Upgrading transformers for Gemma 4 support..."
-docker run --rm "${VLLM_DOCKER_IMAGE}" pip install 'transformers>=4.59' 2>/dev/null || true
+# transformers is upgraded inside the running container by boot_vllm.sh.
+# (An earlier "docker run --rm ... pip install" here changed nothing: the
+# image entrypoint is "vllm serve" and --rm discards the container.)
 
 cd /
 rm -rf "$VLLM_BUILD_DIR"
@@ -443,8 +479,28 @@ echo ""
 echo ">>> [9/11] Creating scripts and services"
 
 # Detect GPU count
-GPU_COUNT=$(lspci | grep -c "Intel.*e223" 2>/dev/null || echo 0)
+GPU_COUNT=$(lspci 2>/dev/null | grep -c "Intel.*e223" || true)
+GPU_COUNT=${GPU_COUNT:-0}
 [[ "$GPU_COUNT" -eq 0 ]] && GPU_COUNT=2  # Default assumption
+
+# Tensor-parallel size and card mask (see VLLM_TP_SIZE at the top).
+if [[ -z "$VLLM_TP_SIZE" ]]; then
+    if [[ "$GPU_COUNT" -ge 2 ]]; then VLLM_TP_SIZE=2; else VLLM_TP_SIZE=1; fi
+fi
+if [[ -z "$VLLM_ZE_AFFINITY_MASK" ]]; then
+    if   [[ "$VLLM_TP_SIZE" -eq 1 ]]; then VLLM_ZE_AFFINITY_MASK="0"
+    elif [[ "$GPU_COUNT" -ge 4 && "$VLLM_TP_SIZE" -eq 2 ]]; then VLLM_ZE_AFFINITY_MASK="1,3"
+    else VLLM_ZE_AFFINITY_MASK=$(seq -s, 0 $((VLLM_TP_SIZE - 1)))
+    fi
+fi
+echo "    vLLM: TP=${VLLM_TP_SIZE} on card(s) ${VLLM_ZE_AFFINITY_MASK} (${GPU_COUNT} card(s) assumed)"
+
+# Under WSL2 the container needs the Windows driver libraries that WSL mounts
+# at /usr/lib/wsl (/dev/dxg itself is already visible through --privileged).
+WSL_DOCKER_ARGS=""
+if [[ "$IS_WSL" == "true" ]]; then
+    WSL_DOCKER_ARGS="-v /usr/lib/wsl:/usr/lib/wsl:ro"
+fi
 
 # --- vLLM startup script ---
 cat > "${REAL_HOME}/start_vllm.sh" << VLLMSCRIPT
@@ -489,7 +545,9 @@ docker exec -d vllm-b70 bash -c "
 #                           — Required for multi-GPU XPU; fork deadlocks on xccl.
 # VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
 #                           — Allows max-model-len > model's native context.
-export ZE_AFFINITY_MASK=1,3
+export ZE_AFFINITY_MASK=${VLLM_ZE_AFFINITY_MASK}
+# WSL2 only: put the Windows driver libraries on the loader path.
+if [ -d /usr/lib/wsl/lib ]; then export LD_LIBRARY_PATH=/usr/lib/wsl/lib:\\\$LD_LIBRARY_PATH; fi
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
 export UR_L0_USE_IMMEDIATE_COMMANDLISTS=0
 export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
@@ -530,7 +588,7 @@ vllm serve /llm/models/${MODEL_LOCAL_NAME} \\
   --language-model-only \\
   --attention-backend TRITON_ATTN \\
   --disable-custom-all-reduce \\
-  --tensor-parallel-size 2 \\
+  --tensor-parallel-size ${VLLM_TP_SIZE} \\
   --gpu-memory-util 0.85 \\
   --block-size 64 \\
   --max-model-len 32768 \\
@@ -544,7 +602,7 @@ vllm serve /llm/models/${MODEL_LOCAL_NAME} \\
   --chat-template /llm/models/${MODEL_LOCAL_NAME}/chat_template.jinja \\
   2>&1 | tee -a /tmp/vllm.log
 "
-echo "vLLM starting (${VLLM_MODEL_NAME}, TP=2 on cards 1,3)..."
+echo "vLLM starting (${VLLM_MODEL_NAME}, TP=${VLLM_TP_SIZE} on card(s) ${VLLM_ZE_AFFINITY_MASK})..."
 echo "Health check: curl http://localhost:${VLLM_PORT}/health"
 VLLMSCRIPT
 
@@ -584,7 +642,7 @@ echo "Starting Docker container..."
 docker stop vllm-b70 2>/dev/null || true
 docker rm vllm-b70 2>/dev/null || true
 
-docker run -d --privileged --shm-size 32g --net=host --ipc=host \\
+docker run -d --privileged --shm-size 32g --net=host --ipc=host ${WSL_DOCKER_ARGS} \\
   --restart=unless-stopped \\
   -v "${MODEL_DIR}:/llm/models" \\
   --name=vllm-b70 \\
@@ -709,7 +767,7 @@ TimeoutStartSec=300
 TimeoutStopSec=30
 ExecStartPre=-/usr/bin/docker stop vllm-b70
 ExecStartPre=-/usr/bin/docker rm vllm-b70
-ExecStart=/usr/bin/docker run -d --privileged --shm-size 32g --net=host --ipc=host --restart=unless-stopped -v ${MODEL_DIR}:/llm/models --name=vllm-b70 --entrypoint= ${VLLM_DOCKER_IMAGE} sleep infinity
+ExecStart=/usr/bin/docker run -d --privileged --shm-size 32g --net=host --ipc=host ${WSL_DOCKER_ARGS} --restart=unless-stopped -v ${MODEL_DIR}:/llm/models --name=vllm-b70 --entrypoint= ${VLLM_DOCKER_IMAGE} sleep infinity
 ExecStop=/usr/bin/docker stop -t 15 vllm-b70
 
 [Install]
@@ -832,9 +890,9 @@ EOF
 # --- VRAM cleanup helper (pre-start hook) ---
 # Reclaims VRAM held by crashed vLLM workers before re-launching the model.
 # Prevents level_zero UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY on dirty restarts.
-CLEANUP_SCRIPT_PATH="\$(cd "\$(dirname "\${BASH_SOURCE[0]}")" && pwd)/vllm_vram_cleanup.sh"
-if [[ -f "\$CLEANUP_SCRIPT_PATH" ]]; then
-    install -m755 "\$CLEANUP_SCRIPT_PATH" /usr/local/bin/vllm_vram_cleanup.sh
+CLEANUP_SCRIPT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/vllm_vram_cleanup.sh"
+if [[ -f "$CLEANUP_SCRIPT_PATH" ]]; then
+    install -m755 "$CLEANUP_SCRIPT_PATH" /usr/local/bin/vllm_vram_cleanup.sh
 else
     curl -fsSL https://raw.githubusercontent.com/Hal9000AIML/arc-pro-b70-inference-setup-ubuntu-server/master/vllm_vram_cleanup.sh \
         -o /usr/local/bin/vllm_vram_cleanup.sh
@@ -847,17 +905,19 @@ fi
 # hang (xe_guc_submit.c:1291 guc_exec_queue_timedout_job) seen on Gemma 4
 # 26B-A4B FP8 TP=4 enforce_eager workloads where a single compute submission
 # can exceed the 5000 ms default timeout.
-XE_TUNING_SRC="\$(cd "\$(dirname "\${BASH_SOURCE[0]}")" && pwd)/xe_tuning.sh"
-if [[ -f "\$XE_TUNING_SRC" ]]; then
-    install -m755 "\$XE_TUNING_SRC" /usr/local/bin/xe_tuning.sh
+XE_TUNING_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/xe_tuning.sh"
+if [[ -f "$XE_TUNING_SRC" ]]; then
+    install -m755 "$XE_TUNING_SRC" /usr/local/bin/xe_tuning.sh
 fi
-XE_TMPFILES_SRC="\$(cd "\$(dirname "\${BASH_SOURCE[0]}")" && pwd)/tmpfiles.d/xe-gpu-tuning.conf"
-if [[ -f "\$XE_TMPFILES_SRC" ]]; then
-    install -m644 "\$XE_TMPFILES_SRC" /etc/tmpfiles.d/xe-gpu-tuning.conf
+XE_TMPFILES_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/tmpfiles.d/xe-gpu-tuning.conf"
+if [[ -f "$XE_TMPFILES_SRC" ]]; then
+    install -m644 "$XE_TMPFILES_SRC" /etc/tmpfiles.d/xe-gpu-tuning.conf
 fi
-XE_UNIT_SRC="\$(cd "\$(dirname "\${BASH_SOURCE[0]}")" && pwd)/systemd/xe-tuning.service"
-if [[ -f "\$XE_UNIT_SRC" ]]; then
-    install -m644 "\$XE_UNIT_SRC" /etc/systemd/system/xe-tuning.service
+XE_UNIT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/systemd/xe-tuning.service"
+if [[ "$IS_WSL" == "true" ]]; then
+    echo "    WSL2: no xe driver, skipping xe-tuning.service."
+elif [[ -f "$XE_UNIT_SRC" ]]; then
+    install -m644 "$XE_UNIT_SRC" /etc/systemd/system/xe-tuning.service
     systemctl daemon-reload
     systemctl enable xe-tuning.service
 fi
@@ -901,12 +961,12 @@ EOF
 #   events.log        state-transition events (card count change, vllm down)
 #   detail-YYYY-MM-DD.log   per-day full detail dump (rotated after 14 days)
 #   dmesg-last.txt    full dmesg snapshot at the most recent failure
-SCRIPT_PATH="\$(cd "\$(dirname "\${BASH_SOURCE[0]}")" && pwd)/gpu_diag_logger.sh"
-if [[ -f "\$SCRIPT_PATH" ]]; then
-    install -m755 "\$SCRIPT_PATH" /usr/local/bin/gpu_diag_logger.sh
+SCRIPT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gpu_diag_logger.sh"
+if [[ -f "$SCRIPT_PATH" ]]; then
+    install -m755 "$SCRIPT_PATH" /usr/local/bin/gpu_diag_logger.sh
 else
     # Fallback: install from GitHub raw URL if running odin-b70-setup.sh standalone
-    curl -fsSL https://raw.githubusercontent.com/Hal9000AIML/arc-pro-b70-inference-setup/master/gpu_diag_logger.sh \
+    curl -fsSL https://raw.githubusercontent.com/Hal9000AIML/arc-pro-b70-inference-setup-ubuntu-server/master/gpu_diag_logger.sh \
         -o /usr/local/bin/gpu_diag_logger.sh
     chmod 755 /usr/local/bin/gpu_diag_logger.sh
 fi
@@ -1125,8 +1185,14 @@ echo "================================================================"
 echo ""
 echo "System:"
 echo "  User:     ${REAL_USER}"
-echo "  Kernel:   $(uname -r)${NEED_REBOOT:+ (NEW KERNEL INSTALLED — REBOOT REQUIRED)}"
-echo "  GPUs:     ${B70_COUNT}x Intel Arc Pro B70"
+KERNEL_NOTE=""
+[[ "${NEED_REBOOT}" == "true" ]] && KERNEL_NOTE=" (NEW KERNEL INSTALLED, REBOOT REQUIRED)"
+echo "  Kernel:   $(uname -r)${KERNEL_NOTE}"
+if [[ "$IS_WSL" == "true" ]]; then
+    echo "  GPUs:     not countable from WSL2 (vLLM TP=${VLLM_TP_SIZE}, cards ${VLLM_ZE_AFFINITY_MASK})"
+else
+    echo "  GPUs:     ${B70_COUNT}x Intel Arc Pro B70"
+fi
 echo "  Docker:   ${VLLM_DOCKER_IMAGE}"
 echo "  Model:    ${VLLM_MODEL} at ${MODEL_PATH}"
 echo ""

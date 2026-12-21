@@ -10,6 +10,44 @@
 > that actually make the cards fast. Without those, llama.cpp on B70 leaves 2–7×
 > on the floor and MoE models SEGV at slot init.
 
+## Status (December 2026)
+
+Read this first. It describes what is in the repo today, including the parts
+that do not match the rest of this README yet.
+
+- **`odin-b70-setup.sh` v1.5.0 now runs to the end.** v1.4.0 as published had
+  a shell syntax error about 70% of the way through (the helper-file lookups
+  for the VRAM cleanup and xe tuning steps), so the run stopped before the
+  systemd services were enabled. If you ran an older copy and found no `vllm-*`
+  services, that was the cause. Pull and re-run.
+- **What the script installs is the vLLM stack**: the vLLM XPU Docker image
+  built from source, the `vllm-*` systemd services and watchdogs, and a
+  llama.cpp Vulkan build as a single-card fallback. The four-server llama.cpp
+  SYCL layout described under "Model Layout" and "Architecture" below is what
+  the reference rig runs today, but the script does not build it yet. The
+  `start_*.sh` files and `systemd/llama-*.service` units in this repo are that
+  layout. Install them for your own account with
+  `sudo ./install_llama_services.sh` (it rewrites the user name and home
+  path, which were hardcoded before) after building llama.cpp with SYCL using
+  the [tuning kit](https://github.com/Hal9000AIML/arc-pro-b70-ubuntu-gpu-speedup-bugfixes).
+- **The vLLM build tracks vLLM `main`.** Upstream now installs the Intel GPU
+  stack from Intel's own package repository inside the image. The community
+  "oneAPI 2026.1 + Triton XPU" patch that circulated in mid 2026 no longer
+  applies to current vLLM (checked 2026-12-21), and its author says upstream
+  has absorbed what it did, so do not try to apply it. The `vllm serve` flags in this script were verified on an April 2026
+  build and have not been re-verified against vLLM 0.35. If the server does
+  not start, check `docker exec vllm-b70 tail -50 /tmp/vllm.log` for a
+  rejected flag first.
+- **Card selection is configurable.** `VLLM_TP_SIZE` and
+  `VLLM_ZE_AFFINITY_MASK` at the top of the script default to TP=2 on cards
+  1,3 with four cards (the verified pair on the reference rig), TP=2 on cards
+  0,1 with two or three, and TP=1 with one. Before this, cards 1,3 were
+  hardcoded, which could not work on a two-card machine.
+- **WSL2 is experimental.** The script detects WSL2 and skips the kernel,
+  GRUB, GuC firmware and xe tuning steps, which do not exist there. This has
+  not been verified on B70 hardware. See the
+  [Windows repo](https://github.com/Hal9000AIML/arc-pro-b70-inference-setup-windows).
+
 Automated setup script for running LLM inference on Intel Arc Pro B70 GPUs with llama.cpp SYCL — four independent model slots, one per card, each on its own port.
 
 ## The three-repo picture
@@ -101,8 +139,8 @@ selection.
 sudo apt-get install -y xorriso p7zip-full wget
 
 # Clone and build the ISO (downloads Ubuntu 24.04.2 ~3 GB on first run)
-git clone https://github.com/Hal9000AIML/arc-pro-b70-inference-setup.git
-cd arc-pro-b70-inference-setup
+git clone https://github.com/Hal9000AIML/arc-pro-b70-inference-setup-ubuntu-server.git
+cd arc-pro-b70-inference-setup-ubuntu-server
 bash build_iso.sh
 
 # Output: arc-pro-b70-autoinstall.iso (~3 GB)
@@ -122,8 +160,10 @@ The first-boot service is idempotent — it touches `/var/lib/prob70/installed` 
 ### Option B — Manual install on existing Ubuntu
 
 ```bash
-# Download
-wget https://raw.githubusercontent.com/Hal9000AIML/arc-pro-b70-inference-setup/main/odin-b70-setup.sh
+# Clone (the script uses helper files from the repo, so clone instead of
+# downloading the one file)
+git clone https://github.com/Hal9000AIML/arc-pro-b70-inference-setup-ubuntu-server.git
+cd arc-pro-b70-inference-setup-ubuntu-server
 chmod +x odin-b70-setup.sh
 
 # Run (takes 20-40 minutes — builds llama.cpp with SYCL backend)
@@ -147,8 +187,8 @@ curl http://localhost:8000/v1/chat/completions \
 ## What the Script Installs
 
 1. **Kernel 6.17+** — Required for the `xe` driver to recognize Battlemage GPUs
-2. **Intel compute-runtime v26.09** — From GitHub, not the APT repo (which is too old for B70)
-3. **Intel Graphics Compiler v2.30.1** — Matching IGC version
+2. **Intel compute-runtime 25.48.36300.8** — From GitHub, not the APT repo (which is too old for B70). Pinned on purpose: 26.09 with IGC 2.30.1 crashed in the JIT on Battlemage. See the comment at the top of `odin-b70-setup.sh` before changing it.
+3. **Intel Graphics Compiler v2.24.8** — The IGC version paired with that runtime
 4. **Intel oneAPI Base Toolkit** — SYCL runtime, Level Zero, oneMKL
 5. **llama.cpp (SYCL backend, built from source)** — OpenCL-free SYCL path; each card runs as an independent server
 6. **llama.cpp (Vulkan backend)** — For RedSage on the x8 slot (port 8003); also useful for GGUF fallback
