@@ -49,6 +49,14 @@ that do not match the rest of this README yet.
   25.48.36300.8 / IGC 2.24.8 pair this script pins. The pin exists because
   of a vLLM JIT crash on 26.09 with IGC 2.30.1; the newer pair has not been
   re-tested with vLLM, so the pin stays until it has.
+- **GuC firmware (checked 2026-12-22):** the script installs the newest
+  Battlemage GuC blob from linux-firmware.git, whatever that is on the day
+  you run it. 70.60.0 is the version this was first verified with. The xe
+  driver in each kernel asks for a specific version: the reference rig now
+  runs kernel 6.17.0-42 with GuC 70.49.4, which is what that kernel asks
+  for. To see what yours wants and what it loaded, run
+  `sudo cat /sys/kernel/debug/dri/0/gt0/uc/guc_info`. A blob newer than the
+  wanted version has not been tested here on 6.17.
 - **WSL2 is experimental.** The script detects WSL2 and skips the kernel,
   GRUB, GuC firmware and xe tuning steps, which do not exist there. This has
   not been verified on B70 hardware. See the
@@ -60,7 +68,7 @@ Automated setup script for running LLM inference on Intel Arc Pro B70 GPUs with 
 
 | Repo | What it does | When you want it |
 |---|---|---|
-| **this repo** | Bare-metal Ubuntu installer: autoinstall ISO, BIOS guide, DDR4 tuning, GuC firmware 70.60.0, systemd + watchdog, first-boot service | Building a box from scratch. Start here. |
+| **this repo** | Bare-metal Ubuntu installer: autoinstall ISO, BIOS guide, DDR4 tuning, current GuC firmware, systemd + watchdog, first-boot service | Building a box from scratch. Start here. |
 | [arc-pro-b70-ubuntu-gpu-speedup-bugfixes](https://github.com/Hal9000AIML/arc-pro-b70-ubuntu-gpu-speedup-bugfixes) | llama.cpp tuning kit: 11 cherry-picks, Mesa PPA, per-model start scripts, SYCL-vs-Vulkan rules, benchmark guardrails | After the box is up, to get production-grade tok/s and MoE stability |
 | [arc-pro-b70-inference-setup-windows](https://github.com/Hal9000AIML/arc-pro-b70-inference-setup-windows) | Windows (WSL2 + Docker) installer for vLLM XPU TP=4 | You're on Windows and want single-model vLLM tensor parallelism |
 
