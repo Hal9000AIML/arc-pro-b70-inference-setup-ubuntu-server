@@ -41,7 +41,9 @@ UPGRADABLE=$(apt list --upgradable 2>/dev/null | grep -iE "intel|xe|gpu|firmware
 UPGRADABLE="[${UPGRADABLE}]"
 
 KERNEL=$(uname -r)
-GUC=$(sudo dmesg 2>/dev/null | grep -iE "xe.*guc.*loaded|bmg_guc" | tail -5 | tr '\n' '|' | sed 's/"/\\"/g; s/|$//')
+# The boot journal keeps these lines for the whole boot. The dmesg ring buffer rolls over
+# within hours on a busy box, and this field then came back empty.
+GUC=$( { sudo journalctl -k -b -o cat 2>/dev/null || sudo dmesg 2>/dev/null; } | grep -iE "Using GuC firmware|xe.*guc.*loaded|bmg_guc" | sort -u | tail -8 | tr '\n' '|' | sed 's/\\/\\\\/g; s/"/\\"/g; s/|$//')
 XE_MOD=$(modinfo xe 2>/dev/null | grep -E "^(filename|version|srcversion):" | tr '\n' '|' | sed 's/"/\\"/g; s/|$//')
 
 LINE="{\"timestamp\":\"$TS\",\"host\":\"$HOST\",\"kernel\":\"$KERNEL\",\"guc_dmesg\":\"$GUC\",\"xe_modinfo\":\"$XE_MOD\",\"packages\":$pkg_json,\"upgradable\":$UPGRADABLE}"
