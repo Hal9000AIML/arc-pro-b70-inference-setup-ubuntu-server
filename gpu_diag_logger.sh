@@ -40,14 +40,20 @@ get_xe_bound() {
 get_vllm_health() {
     curl -sf --max-time 3 http://127.0.0.1:8000/health >/dev/null 2>&1 && echo "OK" || echo "DOWN"
 }
+# Kernel messages of THIS boot. The dmesg ring buffer rolls over within hours on a busy
+# box, which made the counters below drop back to 0 and hid earlier resets. The boot
+# journal keeps the whole boot; dmesg is only the fallback.
+klog() {
+    sudo journalctl -k -b --no-pager -o "${1:-cat}" 2>/dev/null || sudo dmesg 2>/dev/null
+}
 get_pcode_timeouts() {
-    sudo dmesg 2>/dev/null | grep -c 'PCODE initialization timedout' || true
+    klog | grep -c 'PCODE initialization timedout' || true
 }
 get_survivability_count() {
-    sudo dmesg 2>/dev/null | grep -c 'In Survivability Mode' || true
+    klog | grep -c 'In Survivability Mode' || true
 }
 get_engine_resets() {
-    sudo dmesg 2>/dev/null | grep -cE 'Engine reset:.*engine_class' || true
+    klog | grep -cE 'Engine reset:.*engine_class' || true
 }
 
 PCI=$(get_pci_count)
@@ -129,8 +135,8 @@ write_detail() {
         done
         echo ""
 
-        echo "--- recent dmesg: xe / PCODE / Survivability / engine reset ---"
-        sudo dmesg -T 2>/dev/null | grep -iE 'xe |pcode|survivab|engine_class|guc fail|huc fail' | tail -50
+        echo "--- recent kernel log: xe / PCODE / Survivability / engine reset ---"
+        klog short-iso | grep -iE 'xe |pcode|survivab|engine_class|guc fail|huc fail' | tail -50
         echo ""
 
         echo "--- vllm status ---"
@@ -150,8 +156,8 @@ write_detail() {
         echo ""
 
         if [[ "$MODE" == "--on-failure" || "$MODE" == "--boot" ]]; then
-            echo "--- FULL dmesg snapshot saved to dmesg-last.txt ---"
-            sudo dmesg -T 2>/dev/null > "$DMESG_LAST"
+            echo "--- FULL kernel log of this boot saved to dmesg-last.txt ---"
+            klog short-iso > "$DMESG_LAST"
             echo "  ($(wc -l < "$DMESG_LAST") lines, $(stat -c%s "$DMESG_LAST" 2>/dev/null) bytes)"
         fi
     } >> "$DETAIL"
